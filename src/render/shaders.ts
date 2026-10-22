@@ -1,8 +1,14 @@
-import { SAND } from '../config'
+import { SAND, WATER_OPTICS } from '../config'
 import { toolFootprints } from '../simulation/footprints'
 import { bedReliefWgsl } from '../simulation/bed-relief'
 import { grainReliefWgsl } from './grain-relief'
 import { particleOpticsWgsl } from './particle-optics'
+import { waterSurfaceWgsl } from './water-surface'
+
+// Roughness of the water surface for the sun's glitter on its waves.
+const WATER_GLOSS = 0.11
+// Sunlit share of a hole's walls times their albedo, for light they bounce.
+const WALL_BOUNCE = 0.5 * 0.5
 
 export const surfaceShader = `
 struct View {
@@ -14,6 +20,7 @@ struct View {
   grid: vec4f,
   pointer: vec4f,
   shadowBounds: vec4f,
+  // Palm-shadow opacity, seconds (for moving water), -, -.
   shadowControl: vec4f,
   tool: vec4f,
   symmetry: vec4f,
@@ -36,10 +43,12 @@ struct Grain { position: vec4f, velocity: vec4f }
 @group(0) @binding(8) var<storage, read> moistureField: array<f32>;
 @group(0) @binding(9) var<storage, read> glowField: array<f32>;
 @group(0) @binding(10) var<storage, read> packingField: array<f32>;
+@group(0) @binding(11) var<storage, read> rippleField: array<vec4f>;
 ${toolFootprints}
 ${bedReliefWgsl}
 ${grainReliefWgsl}
 ${particleOpticsWgsl}
+${waterSurfaceWgsl}
 fn moistureCell(cell: vec2i) -> f32 {
   let bounded = clamp(cell, vec2i(0), vec2i(i32(view.grid.x) - 1));
   return moistureField[u32(bounded.y) * u32(view.grid.x) + u32(bounded.x)];
@@ -100,11 +109,12 @@ fn toolOutline(position: vec2f) -> f32 {
   }
   return outline;
 }
-fn lightAt(cell: vec2i) -> vec2f {
+// (sun visibility, sky visibility, sunlit walls seen) from the bed-lighting pass.
+fn lightAt(cell: vec2i) -> vec3f {
   let bounded = vec2u(clamp(cell, vec2i(0), vec2i(i32(view.grid.x) - 1)));
-  return lighting[bounded.y * u32(view.grid.x) + bounded.x].xy;
+  return lighting[bounded.y * u32(view.grid.x) + bounded.x].xyz;
 }
-fn illuminationAt(position: vec2f) -> vec2f {
+fn illuminationAt(position: vec2f) -> vec3f {
   let coordinate = (position / view.grid.y + 0.5) * view.grid.x - 0.5;
   let cell = vec2i(floor(coordinate));
   let blend = fract(coordinate);
@@ -348,13 +358,16 @@ fn crumbleGradient(world: vec3f) -> vec3f {
   }
   return gradient / 6.0;
 }
-fn shadeSurface(input: VertexOutput, top: GrainProjection, sideX: GrainProjection, sideZ: GrainProjection, mobile: bool) -> FragmentOutput {
-  let position = input.world.xz;
-  // Damp sand darkens as water fills the pores; past saturation a film floods
-  // the grain relief and turns the surface into a smooth mirror.
-  let moisture = moistureAt(position);
-  let damp = smoothstep(0.02, 0.45, moisture);
-  let film = smoothstep(1.0, 1.25, moisture);
+fn shadeSurface(water: WaterSurface, input: VertexOutput, surfaceTop: GrainProjection, surfaceSideX: GrainProjection, surfaceSideZ: GrainProjection, mobile: bool) -> FragmentOutput {
+  // Under water the sand is shaded where the refracted ray meets it. Its grain
+  // keeps the screen derivatives of the unrefracted point, which differ only
+  // by the surface's gentle magnification.
+  let world = water.floor;
+  let top = GrainProjection(world.xz / grainSize(), surfaceTop.dx, surfaceTop.dy);
+  let sideX = GrainProjection(world.zy / grainSize(), surfaceSideX.dx, surfaceSideX.dy);
+  let sideZ = GrainProjection(world.xy / grainSize(), surfaceSideZ.dx, surfaceSideZ.dy);
+  let position = world.xz;
+  let submerged = water.amount;
   // Kinetic sand: packed faces are smooth, worked material opens up porous.
   let kinetic = view.material.x;
   let packedness = packingAt(position);
@@ -363,14 +376,58 @@ fn shadeSurface(input: VertexOutput, top: GrainProjection, sideX: GrainProjectio
   let heightRight = stateAt(position + vec2f(spacing, 0.0)).x;
   let heightBack = stateAt(position - vec2f(0.0, spacing)).x;
   let heightFront = stateAt(position + vec2f(0.0, spacing)).x;
-  let macroNormal = normalize(vec3f(heightLeft - heightRight, 2.0 * spacing, heightBack - heightFront));
+  var macroNormal = normalize(vec3f(heightLeft - heightRight, 2.0 * spacing, heightBack - heightFront));
+  // A wall running across the grid is a staircase of cell-sized steps facing x
+  // or z in turn, and the two-tap normal flips with them, striping the wall
+  // like a picket fence; at a step's corner it can even look nearly flat.
+  // Sloping and steep faces take the direction they face, and at least the
+  // steepness, from a wider Sobel stencil.
+  if (macroNormal.y < 0.95) {
+    let reach = spacing * 1.5;
+    let backLeft = stateAt(position + vec2f(-reach, -reach)).x;
+    let backRight = stateAt(position + vec2f(reach, -reach)).x;
+    let frontLeft = stateAt(position + vec2f(-reach, reach)).x;
+    let frontRight = stateAt(position + vec2f(reach, reach)).x;
+    let left = stateAt(position - vec2f(reach, 0.0)).x;
+    let right = stateAt(position + vec2f(reach, 0.0)).x;
+    let back = stateAt(position - vec2f(0.0, reach)).x;
+    let front = stateAt(position + vec2f(0.0, reach)).x;
+    let downhill = vec2f(backLeft + 2.0 * left + frontLeft - backRight - 2.0 * right - frontRight,
+      backLeft + 2.0 * back + backRight - frontLeft - 2.0 * front - frontRight) / (8.0 * reach);
+    let sobelSteepness = length(downhill) / sqrt(1.0 + dot(downhill, downhill));
+    let steep = max(length(macroNormal.xz), sobelSteepness);
+    let facing = downhill / max(length(downhill), 1e-9) * steep;
+    let wallNormal = vec3f(facing.x, sqrt(max(1.0 - steep * steep, 0.0)), facing.y);
+    macroNormal = normalize(mix(macroNormal, wallNormal, smoothstep(0.3, 0.6, steep)));
+  }
+  // Each cell of a wall's staircase holds either its top or its foot, so a
+  // per-cell field interpolated along a wall flickers from step to step. A
+  // steep face reads such fields just above and just below itself, across the
+  // face, and blends them by how far up the wall the pixel is.
+  let wallness = smoothstep(0.7, 0.45, macroNormal.y);
+  let across = macroNormal.xz / max(length(macroNormal.xz), 1e-6) * spacing;
+  var upWall = 0.0;
+  var moisture = moistureAt(position);
+  if (wallness > 0.0) {
+    let crest = stateAt(position - across).x;
+    let foot = stateAt(position + across).x;
+    upWall = clamp((world.y - foot) / max(crest - foot, 1e-5), 0.0, 1.0);
+    moisture = mix(moisture, mix(moistureAt(position + across), moistureAt(position - across), upWall), wallness);
+  }
+  // Damp sand darkens as water fills the pores. Under standing water the sand
+  // is soaked, and the water layer above it supplies the smooth reflection.
+  let damp = max(smoothstep(0.02, 0.45, moisture), submerged);
+  let film = smoothstep(1.0, 1.25, moisture) * (1.0 - submerged);
   // Triplanar grain: a projection from above stretches grains into streaks on
   // walls, so steep faces take theirs from a side plane. In between, each
   // pixel picks one plane by a stable dither on steepness, which avoids both
   // doubling the grain cost and ghosting two grain patterns over each other.
   let steepness = smoothstep(0.42, 0.72, 1.0 - macroNormal.y);
   let onSide = hash2(floor(input.clip.xy) + vec2f(7.0, 113.0)).x < steepness;
-  let facingX = abs(macroNormal.x) > abs(macroNormal.z);
+  // A wall facing between x and z dithers between the two side planes by how
+  // squarely it faces each, rather than flipping in coherent bands.
+  let facingWeight = pow(abs(macroNormal.x), 4.0) / max(pow(abs(macroNormal.x), 4.0) + pow(abs(macroNormal.z), 4.0), 1e-12);
+  let facingX = hash2(floor(input.clip.xy) + vec2f(53.0, 17.0)).x < facingWeight;
   var projection = top;
   if (onSide && facingX) { projection = sideX; } else if (onSide) { projection = sideZ; }
   let footprint = max(length(projection.dx), length(projection.dy));
@@ -387,6 +444,14 @@ fn shadeSurface(input: VertexOutput, top: GrainProjection, sideX: GrainProjectio
     filteredCoordinate += stochasticAmount * (projection.dx * jitter.x + projection.dy * jitter.y);
     appearanceDetail = 1.0;
     depthDetail = 1.0 - smoothstep(0.48, 0.90, footprint);
+  } else {
+    // Desktop screens without high pixel density reach that rate too, near one
+    // grain per pixel, where the regular grain lattice beats against the pixel
+    // grid in broad moiré arcs. The same stable sample breaks them up; Retina
+    // screens resolve each grain and keep the exact lattice.
+    let stochasticAmount = smoothstep(0.45, 0.8, footprint);
+    let jitter = hash2(floor(input.clip.xy) + vec2f(19.0, 71.0)) - 0.5;
+    filteredCoordinate += stochasticAmount * (projection.dx * jitter.x + projection.dy * jitter.y);
   }
   let grain = grainAppearance(filteredCoordinate);
   let grainEdge = grain.edge;
@@ -404,7 +469,7 @@ fn shadeSurface(input: VertexOutput, top: GrainProjection, sideX: GrainProjectio
     * (1.0 - 0.7 * packedness * kinetic) * (1.0 - film);
   var crumbleRelief = vec3f(0.0);
   if (crumbleWeight > 0.0) {
-    crumbleRelief = tangentRelief(macroNormal, crumbleGradient(input.world)) * crumbleWeight;
+    crumbleRelief = tangentRelief(macroNormal, crumbleGradient(world)) * crumbleWeight;
   }
   let grainRelief = tangentRelief(macroNormal, facetDirection) * appearanceDetail * reliefScale;
   let normal = normalize(macroNormal + crumbleRelief + grainRelief);
@@ -412,15 +477,18 @@ fn shadeSurface(input: VertexOutput, top: GrainProjection, sideX: GrainProjectio
   // scatters reflections rather than forming a coherent mirror facet, so
   // specular, sky reflection and glints use the grain-level normal without it.
   let glossNormal = normalize(macroNormal + grainRelief);
-  let displacedWorld = input.world + macroNormal * grainHeight;
+  let displacedWorld = world + macroNormal * grainHeight;
   let light = normalize(view.light.xyz);
   let towardEye = normalize(view.eye.xyz - displacedWorld);
   let halfway = normalize(light + towardEye);
   let cosine = max(0.0, dot(normal, light));
   let viewCosine = max(0.02, dot(normal, towardEye));
-  let illumination = illuminationAt(position);
+  var illumination = illuminationAt(position);
+  if (wallness > 0.0) {
+    illumination = mix(illumination, mix(illuminationAt(position + across), illuminationAt(position - across), upWall), wallness);
+  }
   var sunVisibility = illumination.x;
-  if (sunVisibility > 0.02 && sunVisibility < 0.98) { sunVisibility = tracedSunVisibility(input.world, light); }
+  if (sunVisibility > 0.02 && sunVisibility < 0.98) { sunVisibility = tracedSunVisibility(world, light); }
   let shade = treeShadow(position);
   let sprayShade = airborneShadow(position);
   let visibility = sunVisibility * shade * sprayShade;
@@ -437,7 +505,8 @@ fn shadeSurface(input: VertexOutput, top: GrainProjection, sideX: GrainProjectio
   let beachAlbedo = mix(vec3f(0.59, 0.435, 0.25), grainAlbedo, appearanceDetail) * naturalTone * mix(vec3f(1.0), vec3f(0.52, 0.49, 0.45), damp);
   // Kinetic color is a target albedo; each grain keeps its own brightness.
   let albedo = mix(beachAlbedo, view.tint.rgb * dot(beachAlbedo, vec3f(0.2126, 0.7152, 0.0722)) / 0.45, kinetic);
-  let roughness = mix(mix(mix(0.80, material.roughness, appearanceDetail), 0.5, damp * 0.5), 0.07, film);
+  // Water held between damp grains smooths their surface into a soft sheen.
+  let roughness = mix(mix(mix(0.80, material.roughness, appearanceDetail), 0.3, damp * 0.6), 0.07, film);
   let alphaSquared = pow(roughness, 4.0);
   let glossCosine = max(0.0, dot(glossNormal, light));
   let glossViewCosine = max(0.02, dot(glossNormal, towardEye));
@@ -448,16 +517,22 @@ fn shadeSurface(input: VertexOutput, top: GrainProjection, sideX: GrainProjectio
   let geometry = geometryAttenuation(glossCosine, glossViewCosine);
   let specular = distribution * fresnel * geometry / max(4.0 * glossCosine * glossViewCosine, 0.001);
   let diffuse = cosine * (0.84 + 0.16 * (1.0 - viewCosine));
-  let ambient = environment(normal) * (0.24 + 0.16 * macroNormal.y) * occlusion * microOcclusion * mix(0.70, 1.0, shade);
-  let direct = view.sun.rgb * visibility * microOcclusion;
+  // Light reaching sand under water crossed the surface, which focuses the sun
+  // into caustics, and was absorbed along its way down.
+  let underwaterSun = mix(vec3f(1.0), exp(-waterAbsorption * water.sunPath) * 0.97 * water.caustic, submerged);
+  let underwaterSky = mix(vec3f(1.0), exp(-waterAbsorption * (water.surface.y - world.y) * 1.3), submerged);
+  let ambient = environment(normal) * (0.24 + 0.16 * macroNormal.y) * occlusion * microOcclusion * mix(0.70, 1.0, shade) * underwaterSky;
+  let direct = view.sun.rgb * visibility * microOcclusion * underwaterSun;
   let reflected = reflect(-towardEye, glossNormal);
   // A standing film's mirror ray points back up past the viewer, so a pool the
   // camera can see also sees open sky even at the bottom of a hole: hemisphere
   // occlusion would wrongly black it out.
   let reflectionVisibility = mix(occlusion, 1.0, film * 0.85);
-  let environmentSpecular = environment(reflected) * fresnel * pow(1.0 - roughness, 2.0) * 0.32 * reflectionVisibility * mix(0.42, 1.0, shade);
+  // Sand under water reflects into water, which leaves almost nothing to see.
+  let dryReflection = 1.0 - submerged;
+  let environmentSpecular = environment(reflected) * fresnel * pow(1.0 - roughness, 2.0) * 0.32 * reflectionVisibility * mix(0.42, 1.0, shade) * dryReflection;
   let bodyTransmission = albedo * direct * material.translucency * (0.018 + 0.050 * (1.0 - viewCosine)) * roundness * appearanceDetail;
-  let reflectiveGlint = reflectiveGlintAt(position, glossNormal, towardEye, light, visibility, reflectivePixelWidth, material.sparkleAffinity) * (1.0 - 0.8 * damp)
+  let reflectiveGlint = reflectiveGlintAt(position, glossNormal, towardEye, light, visibility, reflectivePixelWidth, material.sparkleAffinity) * (1.0 - 0.8 * damp) * dryReflection
     // Glints are sun reflections, so they dim with the light (2.29 is the afternoon sun's luminance).
     * dot(view.sun.rgb, vec3f(0.2126, 0.7152, 0.0722)) / 2.29
     // Polymer-coated kinetic grains are matte.
@@ -466,17 +541,45 @@ fn shadeSurface(input: VertexOutput, top: GrainProjection, sideX: GrainProjectio
   // ground at vertical, and that ground reflects about half the sun it gets.
   // Flat sand and shallow grooves are unaffected; mounds, castles and walls no
   // longer fall to black on their shadow side.
-  let groundBounce = view.sun.rgb * 0.5 * (1.0 - macroNormal.y) * 0.5 * 0.55 * occlusion;
-  var radiance = albedo * (ambient + direct * diffuse + groundBounce) + direct * specular * glossCosine + environmentSpecular + bodyTransmission;
-  // Bioluminescence lights individual grains, so it reads as sparkling points
-  // rather than a wash; daylight drowns it out, as it does on a real beach.
-  let plankton = pow(fract(grain.materialSeed.x * 7.31 + grain.materialSeed.y * 3.17), 3.0);
-  radiance += vec3f(0.1, 0.62, 1.0) * glowAt(position) * view.sun.w * (0.25 + 2.6 * plankton) * 1.6;
+  let groundBounce = view.sun.rgb * 0.5 * (1.0 - macroNormal.y) * 0.5 * 0.55 * occlusion * underwaterSky;
+  // Inside holes and trenches the sunlit walls light the floor and each other:
+  // about half of each wall is in sun, reflecting about half of it.
+  let wallBounce = view.sun.rgb * illumination.z * ${WALL_BOUNCE} * underwaterSky;
+  var radiance = albedo * (ambient + direct * diffuse + groundBounce + wallBounce) + direct * specular * glossCosine * dryReflection + environmentSpecular + bodyTransmission;
+  // Bioluminescence: dinoflagellates are sparse, about one grain in eleven, and
+  // each flashes on its own. They glow bright enough to bloom, fade at their own
+  // pace after the sand is stirred, and flicker while they do; the wet film
+  // around them glows only faintly. Daylight drowns it out, as on a real beach.
+  let plankton = fract(grain.materialSeed.x * 7.31 + grain.materialSeed.y * 3.17);
+  let stirred = min(glowAt(position), 1.0);
+  let carrier = smoothstep(0.9, 0.94, plankton);
+  let flash = pow(stirred, mix(0.6, 3.0, fract(plankton * 13.7))) * (0.65 + 0.35 * sin(view.shadowControl.y * mix(9.0, 21.0, fract(plankton * 7.9)) + plankton * 40.0));
+  radiance += vec3f(0.08, 0.6, 1.0) * view.sun.w * (carrier * flash * 7.0 + stirred * 0.18);
   radiance *= 1.0 - 0.22 * toolOutline(position);
-  let projected = project(displacedWorld);
+  var glint = reflectiveGlint;
+  if (submerged > 0.0) {
+    // The water surface: sand seen through it and dimmed by the silty water,
+    // the sky (or the pool's wall) mirrored by Fresnel, and the sun's glitter
+    // on its waves. Walls that shade the sand below may leave the surface lit.
+    let fromSurface = normalize(view.eye.xyz - water.surface);
+    let facing = max(dot(water.normal, fromSurface), 0.02);
+    let surfaceFresnel = 0.02 + 0.98 * pow(1.0 - facing, 5.0);
+    let transmitted = exp(-waterAbsorption * water.viewPath);
+    let surfaceSun = tracedSunVisibility(water.surface, light) * treeShadow(water.surface.xz);
+    let mirror = waterReflection(water.surface, reflect(-fromSurface, water.normal));
+    let sunHalf = normalize(light + fromSurface);
+    let sunFresnel = 0.02 + 0.98 * pow(1.0 - max(dot(sunHalf, fromSurface), 0.0), 5.0);
+    let sunFacing = step(0.0, dot(water.normal, light));
+    let glitter = view.sun.rgb * surfaceSun * sunFacing * microfacetDistribution(${WATER_GLOSS ** 4}, max(dot(water.normal, sunHalf), 0.0)) * sunFresnel / (4.0 * facing);
+    let silt = waterSilt * ${WATER_OPTICS.siltScatter} * (environment(vec3f(0.0, 1.0, 0.0)) * 0.5 + view.sun.rgb * surfaceSun * 0.2) * (vec3f(1.0) - transmitted);
+    let throughWater = radiance * transmitted * (1.0 - surfaceFresnel) + mirror * surfaceFresnel + glitter + silt;
+    radiance = mix(radiance, throughWater, submerged);
+    glint = mix(glint, dot(glitter, vec3f(0.2126, 0.7152, 0.0722)) * 0.02, submerged);
+  }
+  let projected = project(select(displacedWorld, water.surface, submerged > 0.5));
   var output: FragmentOutput;
   output.color = vec4f(radiance, 1.0);
-  output.glint = reflectiveGlint;
+  output.glint = glint;
   output.depth = projected.z / projected.w;
   return output;
 }
@@ -488,10 +591,12 @@ fn grainProjection(plane: vec2f) -> GrainProjection {
   return GrainProjection(coordinate, dpdx(coordinate), dpdy(coordinate));
 }
 @fragment fn fragment(input: VertexOutput) -> FragmentOutput {
-  return shadeSurface(input, grainProjection(input.world.xz), grainProjection(input.world.zy), grainProjection(input.world.xy), false);
+  let water = waterSurfaceFor(input.world, view.shadowControl.y);
+  return shadeSurface(water, input, grainProjection(input.world.xz), grainProjection(input.world.zy), grainProjection(input.world.xy), false);
 }
 @fragment fn fragmentMobile(input: VertexOutput) -> FragmentOutput {
-  return shadeSurface(input, grainProjection(input.world.xz), grainProjection(input.world.zy), grainProjection(input.world.xy), true);
+  let water = waterSurfaceFor(input.world, view.shadowControl.y);
+  return shadeSurface(water, input, grainProjection(input.world.xz), grainProjection(input.world.zy), grainProjection(input.world.xy), true);
 }
 struct GrainOutput {
   @builtin(position) clip: vec4f,

@@ -20,6 +20,7 @@ struct ResetParams {
 @group(0) @binding(4) var<storage, read_write> moistureB: array<f32>;
 @group(0) @binding(5) var<storage, read_write> packingA: array<f32>;
 @group(0) @binding(6) var<storage, read_write> packingB: array<f32>;
+@group(0) @binding(7) var<storage, read_write> glow: array<f32>;
 
 fn address(cell: vec2i) -> u32 {
   let size = i32(params.grid.x);
@@ -62,5 +63,8 @@ fn main(@builtin(global_invocation_id) invocation: vec3u) {
   moistureB[index] = moistureB[index] * (1.0 - settle);
   packingA[index] = mix(packingA[index], ${KINETIC.initialPacking}, settle);
   packingB[index] = mix(packingB[index], ${KINETIC.initialPacking}, settle);
+  // Plankton a stroke stirred fade under the water as the prints do; the
+  // breaking wave lights its own.
+  glow[index] = glow[index] * (1.0 - settle);
 }
 `

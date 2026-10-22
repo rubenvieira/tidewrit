@@ -102,6 +102,31 @@ export const WATER = {
   dampHold: 0.03,
 } as const
 
+// Surface waves on standing water, on a grid half the bed's resolution. Wave
+// speed is the shallow-water √(g·depth), capped at `maxSpeed` (m/s) for the
+// explicit step's stability. Energy fades with time constant `damping` (s) in
+// open water and `filmDamping` in a film on the sand. Height changes of the
+// bed or film under the water push the surface by `coupling` of the part above
+// `creep` (m per substep), clamped to `maxPush`; a moving contact presses it
+// down. The surface settles back to rest with time constant `settle` (s);
+// `maxHeight` (m) only bounds it.
+export const RIPPLES = {
+  maxSpeed: 0.2, damping: 1.1, filmDamping: 0.5,
+  // Water this shallow (m) does not carry waves; it is still drawn as a film.
+  // Waves travel at least as fast as in water `minWaveDepth` deep.
+  minDepth: 0.00006, minWaveDepth: 0.002,
+  coupling: 1, creep: 0.00001, maxPush: 0.0012, contactPush: 0.1,
+  settle: 1, maxHeight: 0.006,
+  // Depth (m) of the dimple a landing drop knocks into standing water, per unit of water.
+  dropDimple: 0.0012,
+} as const
+
+// Optics of standing water: absorption (1/m) per RGB channel, the color and
+// strength of light scattered back by suspended silt, and the refractive index.
+export const WATER_OPTICS = {
+  absorption: [9, 4, 3], silt: [0.3, 0.34, 0.26], siltScatter: 0.1, ior: 1.333,
+} as const
+
 // Digging: scoop volume per second at the default size (scales with size²),
 // the scoop radius and how far the spoil is thrown, in units of the size
 // slider, and the spoil's moisture. Thrown spoil is loose rather than packed,

@@ -1,6 +1,7 @@
-import { KINETIC, SAND, WATER, type Deposit } from '../config'
+import { KINETIC, RIPPLES, SAND, WATER, type Deposit } from '../config'
 import { checkedShader } from '../platform/shader'
 import { fluxLayout } from './flux'
+import { WaterRipples } from './ripples'
 import { sweptKernels } from './swept-kernels'
 
 const dropParamVectors = 4 + WATER.maxDropsPerFrame * 3
@@ -25,6 +26,7 @@ struct DropParams {
 @group(0) @binding(3) var<storage, read_write> glow: array<f32>;
 @group(0) @binding(4) var<storage, read_write> packing: array<f32>;
 @group(0) @binding(5) var<storage, read_write> impactFlux: array<Flux>;
+@group(0) @binding(6) var<storage, read_write> ripples: array<vec4f>;
 
 fn dropAddress(cell: vec2i) -> u32 {
   return u32(cell.y) * u32(params.grid.x) + u32(cell.x);
@@ -85,6 +87,7 @@ fn wet(@builtin(global_invocation_id) invocation: vec3u) {
   var height = state[index].x;
   var light = glow[index];
   var packed = packing[index];
+  var splashing = 0.0;
   if (params.limits.z > 0.5 && inImpactRegion(vec2i(cell))) {
     var incoming = 0.0;
     for (var axis = 0u; axis < 4u; axis++) {
@@ -112,6 +115,7 @@ fn wet(@builtin(global_invocation_id) invocation: vec3u) {
     }
     let splash = shape.w * (1.0 - smoothstep(0.55, 1.0, sqrt(distanceSquared) / max(shape.z, 1e-7)));
     wetness += splash;
+    splashing += splash;
     // Landing water stirs the plankton it carries.
     light += splash * 0.8;
   }
@@ -119,6 +123,16 @@ fn wet(@builtin(global_invocation_id) invocation: vec3u) {
   packing[index] = packed;
   moisture[index] = min(wetness, params.limits.x);
   state[index].x = height;
+  // A drop landing in standing water knocks a dimple into its surface, which
+  // rings outward. One bed cell of each 2x2 block writes its ripple cell.
+  if (all(cell % vec2u(2u) == vec2u(0u))) {
+    let ripple = (cell.y / 2u) * (resolution / 2u) + cell.x / 2u;
+    var surface = ripples[ripple];
+    if (surface.w >= ${RIPPLES.minDepth}) {
+      surface.x = max(surface.x - splashing * ${RIPPLES.dropDimple}, -${RIPPLES.maxHeight});
+      ripples[ripple] = surface;
+    }
+  }
 }
 `
 
@@ -228,6 +242,8 @@ export class SandWater {
   readonly glow: GPUBuffer
   /** How packed the surface sand is, 0 loose to 1 molded (ping-pong with the state). */
   readonly packing: GPUBuffer[]
+  /** Waves on standing water (ping-pong with the state). */
+  readonly ripples: WaterRipples
   private readonly initialPacking: Float32Array
   private readonly dropUniform: GPUBuffer
   private readonly dropData = new Float32Array(dropParamVectors * 4)
@@ -248,9 +264,11 @@ export class SandWater {
     this.initialPacking = new Float32Array(resolution * resolution).fill(KINETIC.initialPacking)
     this.glow = device.createBuffer({ label: 'Bioluminescence', size: resolution * resolution * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST })
     this.dropUniform = device.createBuffer({ label: 'Water drops', size: dropParamBytes, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST })
+    this.ripples = new WaterRipples(device, resolution)
   }
 
   async initialize(states: GPUBuffer[], flux: GPUBuffer, uniforms: GPUBuffer[], contact: GPUBuffer) {
+    await this.ripples.initialize(states, this.moisture, uniforms, contact)
     const [drops, hydrate] = await Promise.all([
       checkedShader(this.device, 'Water drops WGSL', dropShader),
       checkedShader(this.device, 'Moisture transport WGSL', hydrateShader),
@@ -267,6 +285,7 @@ export class SandWater {
       { binding: 3, resource: { buffer: this.glow } },
       { binding: 4, resource: { buffer: this.packing[index] } },
       { binding: 5, resource: { buffer: flux } },
+      { binding: 6, resource: { buffer: this.ripples.buffers[index] } },
     ] }))
     this.impactGroups = states.map((state) => this.device.createBindGroup({ layout: this.impactPipeline.getBindGroupLayout(0), entries: [
       { binding: 0, resource: { buffer: this.dropUniform } },
@@ -349,13 +368,15 @@ export class SandWater {
     pass.setPipeline(this.hydratePipeline)
     pass.setBindGroup(0, this.hydrateGroups[slot][current])
     pass.dispatchWorkgroups(Math.ceil(this.resolution / 8), Math.ceil(this.resolution / 8))
+    this.ripples.encode(pass, slot, current)
   }
 
   /** Dry, dark, freshly settled sand: no moisture or glow, and the tray's starting packing. */
   clear(encoder: GPUCommandEncoder) {
     for (const buffer of [...this.moisture, this.glow]) encoder.clearBuffer(buffer)
     for (const buffer of this.packing) this.device.queue.writeBuffer(buffer, 0, this.initialPacking)
+    this.ripples.clear(encoder)
   }
 
-  dispose() { [...this.moisture, ...this.packing, this.glow, this.dropUniform].forEach((buffer) => buffer.destroy()) }
+  dispose() { [...this.moisture, ...this.packing, this.glow, this.dropUniform].forEach((buffer) => buffer.destroy()); this.ripples.dispose() }
 }

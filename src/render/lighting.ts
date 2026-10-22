@@ -40,7 +40,10 @@ fn illuminate(@builtin(global_invocation_id) invocation: vec3u) {
     vec2f(0.70710678, 0.70710678), vec2f(-0.70710678, -0.70710678),
     vec2f(0.70710678, -0.70710678), vec2f(-0.70710678, 0.70710678));
   let radii = array<f32, 6>(1.0, 2.0, 4.0, 8.0, 16.0, 32.0);
+  // Sun direction across the bed, scaled by how squarely the sun meets a wall.
+  let across = light.xz * select(0.0, 1.0 / length(light.xz), length(light.xz) > 1e-4) * sqrt(max(0.0, 1.0 - light.y * light.y));
   var obscured = 0.0;
+  var bounce = 0.0;
   for (var axis = 0u; axis < 8u; axis++) {
     let direction = directions[axis];
     let tangentSlope = dot(gradient, direction);
@@ -52,9 +55,14 @@ fn illuminate(@builtin(global_invocation_id) invocation: vec3u) {
       let slope = (sampleHeight(probe) - height - 0.00008) / distance;
       highestSlope = max(highestSlope, slope);
     }
-    obscured += horizonOcclusionSquared(tangentSlope, highestSlope);
+    let blocked = horizonOcclusionSquared(tangentSlope, highestSlope);
+    obscured += blocked;
+    // Sky hidden behind a wall is replaced by the wall itself. A wall in this
+    // direction faces back toward the cell, and the sun lights it in proportion
+    // to how directly it faces the sun.
+    bounce += blocked * max(0.0, -dot(direction, across));
   }
-  lighting[invocation.y * u32(view.grid.x) + invocation.x] = vec4f(visibility, clamp(1.0 - obscured / 8.0, 0.0, 1.0), 0.0, 0.0);
+  lighting[invocation.y * u32(view.grid.x) + invocation.x] = vec4f(visibility, clamp(1.0 - obscured / 8.0, 0.0, 1.0), bounce / 8.0, 0.0);
 }
 `
 

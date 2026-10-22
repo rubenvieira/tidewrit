@@ -110,6 +110,7 @@ export class SandSolver {
         { binding: 4, resource: { buffer: this.water.moisture[1] } },
         { binding: 5, resource: { buffer: this.water.packing[0] } },
         { binding: 6, resource: { buffer: this.water.packing[1] } },
+        { binding: 7, resource: { buffer: this.water.glow } },
       ],
     }))
     this.reset()
@@ -186,6 +187,7 @@ export class SandSolver {
     encoder.clearBuffer(this.ledger)
     encoder.clearBuffer(this.contact)
     encoder.clearBuffer(this.contactPressure)
+    this.water.ripples.clear(encoder)
   }
 
   encode(encoder: GPUCommandEncoder, steps: readonly (readonly Stroke[])[]) {

@@ -1,11 +1,19 @@
 import { SAND } from '../config'
 import type { SandCamera } from './camera'
+import type { Daylight } from './daylight'
 import type { WaveResetState } from '../reset/effect'
 import { WAVE_RESET } from '../reset/effect'
 import { WATER_CAUSTIC_FORMAT, WATER_FIELD_FORMAT, WATER_FIELD_RESOLUTION, waterCausticShader, waterFieldShader, waterOverlayShader } from './water-reset'
 
+// Depth of field: a thin lens focused on the middle of the bed. Each pixel's
+// distance comes from the camera ray meeting the bed plane, which every
+// sculpture stays close to, so no depth buffer is needed. Blur radius is
+// circle-of-confusion scale × |1 - focus distance / distance|, in pixels.
 const legacyEncodeShader = `
 @group(0) @binding(0) var sourceTexture: texture_2d<f32>;
+struct Lens { eye: vec4f, forward: vec4f, right: vec4f, up: vec4f, focus: vec4f }
+@group(0) @binding(1) var<uniform> lens: Lens;
+@group(0) @binding(2) var lensSampler: sampler;
 struct VertexOutput { @builtin(position) clip: vec4f }
 @vertex fn vertex(@builtin(vertex_index) index: u32) -> VertexOutput {
   let positions = array<vec2f, 3>(vec2f(-1.0, -1.0), vec2f(3.0, -1.0), vec2f(-1.0, 3.0));
@@ -19,15 +27,36 @@ fn toneMap(color: vec3f) -> vec3f {
 fn toSrgb(color: vec3f) -> vec3f {
   return select(color * 12.92, 1.055 * pow(max(color, vec3f(0.0)), vec3f(1.0 / 2.4)) - 0.055, color > vec3f(0.0031308));
 }
+fn blurRadius(pixel: vec2f) -> f32 {
+  let size = lens.focus.zw;
+  let ndc = vec2f(2.0 * pixel.x / size.x - 1.0, 1.0 - 2.0 * pixel.y / size.y);
+  let ray = lens.forward.xyz + ndc.x * lens.eye.w * lens.forward.w * lens.right.xyz + ndc.y * lens.eye.w * lens.up.xyz;
+  let distance = length(ray) * (lens.right.w - lens.eye.y) / min(ray.y, -1e-4);
+  return lens.focus.y * abs(1.0 - lens.focus.x / distance);
+}
 @fragment fn fragment(input: VertexOutput) -> @location(0) vec4f {
   let pixel = vec2i(input.clip.xy);
-  let radiance = textureLoad(sourceTexture, pixel, 0).rgb;
-  return vec4f(toSrgb(toneMap(radiance)), 1.0);
+  var radiance = textureLoad(sourceTexture, pixel, 0).rgb;
+  let radius = blurRadius(input.clip.xy);
+  // Gathered in linear light, so bright highlights open into soft discs.
+  if (radius > 0.4) {
+    let texel = 1.0 / lens.focus.zw;
+    var sum = radiance;
+    for (var tap = 1u; tap <= 12u; tap++) {
+      let angle = f32(tap) * 2.39996323;
+      let offset = vec2f(cos(angle), sin(angle)) * (radius * sqrt(f32(tap) / 12.0));
+      sum += textureSampleLevel(sourceTexture, lensSampler, (input.clip.xy + offset) * texel, 0.0).rgb;
+    }
+    radiance = sum / 13.0;
+  }
+  // The blur radius rides along in alpha (in units of 8 px) for the glints.
+  return vec4f(toSrgb(toneMap(radiance)), min(radius / 8.0, 1.0));
 }
 `
 
 const postShader = `
-struct PostView { texel: vec4f }
+// texel = (1/width, 1/height, width, height); light.x = how much night it is.
+struct PostView { texel: vec4f, light: vec4f }
 @group(0) @binding(0) var postSampler: sampler;
 @group(0) @binding(1) var sourceTexture: texture_2d<f32>;
 @group(0) @binding(2) var<uniform> postView: PostView;
@@ -74,9 +103,12 @@ fn filmicGrade(color: vec3f, uv: vec2f) -> vec3f {
   let texel = postView.texel.xy;
   let viewport = max(postView.texel.zw, vec2f(1.0));
   let portraitTame = 1.0 - smoothstep(0.70, 1.10, viewport.x / viewport.y);
-  let glintTexel = texel * mix(1.0, 0.58, portraitTame);
-  let glintGain = mix(1.0, 0.62, portraitTame);
-  let base = textureSample(sourceTexture, postSampler, input.uv).rgb;
+  let source = textureSample(sourceTexture, postSampler, input.uv);
+  let base = source.rgb;
+  // Out of focus, a sparkle spreads into a dimmer disc of the lens's blur.
+  let defocus = 1.0 + source.a * 4.0;
+  let glintTexel = texel * mix(1.0, 0.58, portraitTame) * defocus;
+  let glintGain = mix(1.0, 0.62, portraitTame) / (defocus * defocus);
   let offsets = array<vec2f, 16>(
     vec2f(1.3, 0.0), vec2f(-1.3, 0.0), vec2f(0.0, 1.3), vec2f(0.0, -1.3),
     vec2f(1.0, 1.0), vec2f(-1.0, 1.0), vec2f(1.0, -1.0), vec2f(-1.0, -1.0),
@@ -89,7 +121,17 @@ fn filmicGrade(color: vec3f, uv: vec2f) -> vec3f {
     bloom += bright(textureSample(sourceTexture, postSampler, input.uv + offsets[index] * texel).rgb) * weights[index];
   }
   let bloomed = clamp(base + bloom * 2.15, vec3f(0.0), vec3f(1.0));
-  let color = filmicGrade(bloomed, input.uv);
+  var color = filmicGrade(bloomed, input.uv);
+  // Moonlight reads blue to night-adapted eyes and colors fade: sand and its
+  // shadows cool toward a lifted blue-grey. Saturated light (glowing plankton)
+  // keeps its own color.
+  let night = postView.light.x;
+  if (night > 0.0) {
+    let luma = luminance(color);
+    let chroma = length(color - vec3f(luma));
+    let moonlit = clamp(vec3f(luma) * vec3f(0.74, 0.9, 1.22) * 1.1 + vec3f(0.004, 0.009, 0.02), vec3f(0.0), vec3f(1.0));
+    color = mix(color, moonlit, night * 0.75 * (1.0 - smoothstep(0.08, 0.22, chroma)));
+  }
 
   let glintCenter = textureSample(glintTexture, postSampler, input.uv).r * glintGain;
 
@@ -150,11 +192,16 @@ fn filmicGrade(color: vec3f, uv: vec2f) -> vec3f {
 }
 `
 
+// Aperture of the virtual camera: f/8 keeps the middle of the tray crisp and
+// softens its near and far edges as a close-up photograph would.
+const LENS = { fNumber: 8 } as const
+
 export const HDR_SCENE_FORMAT: GPUTextureFormat = 'rgba16float'
 export const GLINT_FORMAT: GPUTextureFormat = 'r16float'
 
 export class SandPostProcess {
   private readonly uniform: GPUBuffer
+  private readonly lensUniform: GPUBuffer
   private readonly overlayUniform: GPUBuffer
   private readonly sampler: GPUSampler
   private readonly legacyEncodeModule: GPUShaderModule
@@ -198,8 +245,9 @@ export class SandPostProcess {
     this.device = device
     this.legacyFormat = legacyFormat
     this.targetFormat = targetFormat
-    this.uniform = device.createBuffer({ label: 'Filmic post uniform', size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST })
-    this.overlayUniform = device.createBuffer({ label: 'Wave overlay uniform', size: 112, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST })
+    this.uniform = device.createBuffer({ label: 'Filmic post uniform', size: 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST })
+    this.lensUniform = device.createBuffer({ label: 'Depth of field lens', size: 80, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST })
+    this.overlayUniform = device.createBuffer({ label: 'Wave overlay uniform', size: 160, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST })
     this.sampler = device.createSampler({ label: 'Filmic post sampler', magFilter: 'linear', minFilter: 'linear', mipmapFilter: 'linear', addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge' })
     this.waterSurfaceField = device.createTexture({
       label: 'Reset water surface field', size: [WATER_FIELD_RESOLUTION, WATER_FIELD_RESOLUTION], format: WATER_FIELD_FORMAT,
@@ -280,6 +328,8 @@ export class SandPostProcess {
     this.compositeSceneView = this.compositeScene.createView()
     this.legacyEncodeGroup = this.device.createBindGroup({ layout: this.legacyEncodePipeline.getBindGroupLayout(0), entries: [
       { binding: 0, resource: this.hdrSceneView },
+      { binding: 1, resource: { buffer: this.lensUniform } },
+      { binding: 2, resource: this.sampler },
     ] })
     this.postGroup = this.device.createBindGroup({ layout: this.postPipeline.getBindGroupLayout(0), entries: [
       { binding: 0, resource: this.sampler },
@@ -297,7 +347,9 @@ export class SandPostProcess {
     this.device.queue.writeBuffer(this.uniform, 0, new Float32Array([1 / width, 1 / height, width, height]))
   }
 
-  setWaveState(waveState: WaveResetState, camera: SandCamera) {
+  setWaveState(waveState: WaveResetState, camera: SandCamera, daylight: Daylight) {
+    this.setLens(camera)
+    this.device.queue.writeBuffer(this.uniform, 16, new Float32Array([daylight.night, 0, 0, 0]))
     this.waveActive = waveState.active
     const data = new Float32Array([
       ...camera.eye, camera.tanHalfFov,
@@ -307,8 +359,26 @@ export class SandPostProcess {
       waveState.active ? 1 : 0, waveState.currentBaseFront, waveState.time, SAND.extent * 0.5,
       WAVE_RESET.shorelineFeather, WAVE_RESET.foamWidth, WAVE_RESET.foamTrail, WAVE_RESET.waterOpacity,
       WAVE_RESET.waterTintStrength, WAVE_RESET.washGloss, WAVE_RESET.rippleScale, WAVE_RESET.rippleDrift,
+      ...daylight.direction, daylight.night,
+      ...daylight.sun, 0,
+      ...daylight.sky, 0,
     ])
     this.device.queue.writeBuffer(this.overlayUniform, 0, data)
+  }
+
+  private setLens(camera: SandCamera) {
+    // A 35 mm-format camera with the view's field of view, stopped down to
+    // LENS.fNumber: blur diameter on the sensor over sensor height, as a radius in pixels.
+    const sensor = 0.024
+    const focal = sensor / 2 / camera.tanHalfFov
+    const scale = focal / LENS.fNumber * focal / (camera.distance - focal) / sensor * this.height / 2
+    this.device.queue.writeBuffer(this.lensUniform, 0, new Float32Array([
+      ...camera.eye, camera.tanHalfFov,
+      ...camera.forward, camera.aspect,
+      ...camera.right, SAND.depth,
+      ...camera.up, 0,
+      camera.distance, scale, this.width, this.height,
+    ]))
   }
 
   get target() {
@@ -373,6 +443,7 @@ export class SandPostProcess {
     this.waterMotionField.destroy()
     this.waterCausticField.destroy()
     this.uniform.destroy()
+    this.lensUniform.destroy()
     this.overlayUniform.destroy()
   }
 }

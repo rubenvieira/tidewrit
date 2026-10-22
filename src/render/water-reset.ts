@@ -18,6 +18,15 @@ struct OverlayView {
   waveFront: vec4f,
   waveShape: vec4f,
   waveLook: vec4f,
+  // The current daylight: direction toward the sun or moon and how much night
+  // it is; the direct light's color; the sky's tint.
+  light: vec4f,
+  sunLight: vec4f,
+  skyLight: vec4f,
+}
+// Direct light relative to the afternoon sun the wave's look was tuned under.
+fn sunTint() -> vec3f {
+  return overlay.sunLight.rgb / vec3f(2.55, 2.2695, 1.7595);
 }
 struct WaveSample {
   height: f32,
@@ -267,7 +276,7 @@ fn differentialCaustic(bedPoint: vec2f, time: f32, sunDirection: vec3f) -> f32 {
   let bedPoint = fieldWorld(input.uv);
   let waterDistance = bedPoint.y - shorelineFront(bedPoint.x, overlay.waveFront.y, overlay.waveFront.z);
   if (waterDistance < -overlay.waveShape.x * 0.20) { return 1.0; }
-  let sunDirection = normalize(vec3f(0.6967067, 0.65, -0.7173561));
+  let sunDirection = normalize(overlay.light.xyz);
   return differentialCaustic(bedPoint, overlay.waveFront.z, sunDirection);
 }
 `
@@ -433,11 +442,14 @@ fn edgeSafeRefractionUv(sampleUv: vec2f, dimensions: vec2f) -> vec2f {
   let surface = solveSurface(input.uv, overlay.waveFront.z);
   let viewDirection = normalize(-incident);
   let noV = max(dot(surface.normal, viewDirection), 0.001);
-  let sunDirection = normalize(vec3f(0.6967067, 0.65, -0.7173561));
+  let sunDirection = normalize(overlay.light.xyz);
+  let sunColor = sunTint();
+  let skyColor = overlay.skyLight.rgb;
+  let night = overlay.light.w;
 
   let reflectedDirection = reflect(incident, surface.normal);
   let fresnel = fresnelDielectric(noV, 1.0, 1.333);
-  let reflection = skyRadiance(reflectedDirection, sunDirection, overlay.waveFront.z) * 2.15;
+  let reflection = skyRadiance(reflectedDirection, sunDirection, overlay.waveFront.z) * 2.15 * skyColor;
 
   let bedRed = refractedBedWorld(surface, incident, 1.0 / 1.3310);
   let bedGreen = refractedBedWorld(surface, incident, 1.0 / 1.3330);
@@ -464,9 +476,9 @@ fn edgeSafeRefractionUv(sampleUv: vec2f, dimensions: vec2f) -> vec2f {
 
   let extinction = vec3f(0.34, 0.075, 0.030) * mix(0.84, 1.16, overlay.waveLook.x);
   let transmittance = exp(-extinction * pathLength);
-  let scatterColor = vec3f(0.018, 0.115, 0.17) * mix(0.68, 1.14, overlay.waveLook.x);
+  let scatterColor = vec3f(0.018, 0.115, 0.17) * mix(0.68, 1.14, overlay.waveLook.x) * (0.6 * sunColor + 0.4 * skyColor);
   var transmission = refractedBed * transmittance + scatterColor * (vec3f(1.0) - transmittance);
-  let causticColor = vec3f(1.0, 0.97, 0.86) * 0.20 + vec3f(0.84, 0.94, 1.0) * 0.05;
+  let causticColor = (vec3f(1.0, 0.97, 0.86) * 0.20 + vec3f(0.84, 0.94, 1.0) * 0.05) * sunColor;
   transmission += causticColor * (causticLace * causticDepth);
 
   let halfVector = normalize(viewDirection + sunDirection);
@@ -477,12 +489,12 @@ fn edgeSafeRefractionUv(sampleUv: vec2f, dimensions: vec2f) -> vec2f {
   let microFresnel = fresnelDielectric(voH, 1.0, 1.333);
   let specularBrdf = ggxDistribution(noH, roughness) * smithVisibility(noV, noL, roughness) * microFresnel
     / max(4.0 * noV * max(noL, 0.001), 0.001);
-  let sunSpecular = vec3f(1.0, 0.88, 0.69) * specularBrdf * noL * 2.4;
+  let sunSpecular = vec3f(1.0, 0.88, 0.69) * specularBrdf * noL * 2.4 * sunColor;
 
   let sunMirror = max(dot(reflectedDirection, sunDirection), 0.0);
   let glitter = pow(sunMirror, 340.0) * 2.2 + pow(sunMirror, 85.0) * 0.24;
   let waveMicro = 0.68 + 0.32 * valueNoise(surface.position.xz * 84.0 + vec2f(overlay.waveFront.z * 1.4, -overlay.waveFront.z * 1.1));
-  let sunGlitter = vec3f(1.0, 0.92, 0.76) * glitter * waveMicro;
+  let sunGlitter = vec3f(1.0, 0.92, 0.76) * glitter * waveMicro * sunColor;
 
   let nearFront = 1.0 - smoothstep(0.0, overlay.waveShape.y * 2.2, surface.waterDistance);
   let forwardScatter = pow(max(dot(viewDirection, -sunDirection), 0.0), 4.0) * nearFront;
@@ -494,11 +506,29 @@ fn edgeSafeRefractionUv(sampleUv: vec2f, dimensions: vec2f) -> vec2f {
   var color = mix(sourceLinear, waterColor, opticalWeight);
 
   let foam = sampleSurface(surface.position.xz).a * waterMask;
-  let foamLight = 0.62 + noL * 0.38;
+  let foamLight = (0.62 + noL * 0.38) * sunColor * 0.6 + skyColor * 0.4;
   let foamColor = vec3f(0.94, 0.975, 1.0) * foamLight + reflection * 0.08;
   let foamOpacity = foam * mix(0.54, 0.82, smoothstep(0.0, 0.9, foam));
   color = mix(color, foamColor, foamOpacity);
   color += vec3f(1.0, 0.96, 0.88) * foam * sunGlitter * 0.07;
+
+  // At night the breaking water lights up: plankton tumbling in the foam flash
+  // blue, in flickering specks over a soft halo. Daylight drowns it out.
+  if (night > 0.0) {
+    let spread = overlay.waveShape.y * 0.8;
+    let halo = (sampleSurface(surface.position.xz + vec2f(spread, 0.0)).a + sampleSurface(surface.position.xz - vec2f(spread, 0.0)).a
+      + sampleSurface(surface.position.xz + vec2f(0.0, spread)).a + sampleSurface(surface.position.xz - vec2f(0.0, spread)).a) * 0.25 * waterMask;
+    // One candidate speck per 1.7 mm cell, about a third of them lit, each a
+    // round dot that flickers on its own.
+    let scaled = surface.position.xz * 600.0;
+    let cell = floor(scaled);
+    let seed = hash21(cell + vec2f(17.0, 59.0));
+    let centre = cell + 0.2 + 0.6 * vec2f(hash21(cell + vec2f(3.0, 7.0)), hash21(cell + vec2f(11.0, 5.0)));
+    let flicker = 0.5 + 0.5 * sin(overlay.waveFront.z * mix(8.0, 19.0, seed) + seed * 40.0);
+    let specks = (1.0 - smoothstep(0.12, 0.4, length(scaled - centre))) * step(0.66, seed) * flicker;
+    let plankton = foam * (0.3 + 2.6 * specks) + halo * 0.4 + nearFront * waterMask * 0.12;
+    color += vec3f(0.08, 0.62, 1.0) * plankton * night;
+  }
 
   return vec4f(clamp(toSrgb(color), vec3f(0.0), vec3f(1.0)), source.a);
 }

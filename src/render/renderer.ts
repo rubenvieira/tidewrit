@@ -83,6 +83,7 @@ export class SandRenderer {
       { binding: 8, resource: { buffer: this.solver.water.moisture[index] } },
       { binding: 9, resource: { buffer: this.solver.water.glow } },
       { binding: 10, resource: { buffer: this.solver.water.packing[index] } },
+      { binding: 11, resource: { buffer: this.solver.water.ripples.buffers[index] } },
     ] }))
     this.grainPipeline = await this.device.createRenderPipelineAsync({ label: 'Loose sand grains', layout: 'auto',
       vertex: { module, entryPoint: 'grainVertex' }, fragment: { module, entryPoint: 'grainFragment', targets: [
@@ -136,7 +137,8 @@ export class SandRenderer {
       this.solver.resolution, SAND.extent, this.width, this.height,
       pointer.to.x, pointer.to.y, pointer.radius, showPointer ? 1 : 0,
       this.shadow.centerX, this.shadow.centerZ, this.shadow.halfWidth, this.shadow.halfHeight,
-      this.shadow.opacity * this.daylight.shadow, 0, 0, 0,
+      // Seconds for moving water, wrapped well inside float precision.
+      this.shadow.opacity * this.daylight.shadow, (now / 1000) % 1000, 0, 0,
       preview.kind, preview.angle, preview.direction.x, preview.direction.y,
       preview.symmetry.rotations, preview.symmetry.mirror ? 1 : 0, preview.variant, 0,
       ...this.daylight.sun, this.daylight.night,
@@ -171,7 +173,7 @@ export class SandRenderer {
       pass.draw(6, this.solver.particleCount)
     }
     pass.end()
-    this.post.setWaveState(waveState, this.camera)
+    this.post.setWaveState(waveState, this.camera, this.daylight)
     this.post.encode(encoder, target)
   }
 
