@@ -130,6 +130,9 @@ export function mountChrome(o: MountOptions = {}) {
 
   const about = document.querySelector<HTMLDialogElement>('#about');
   document.querySelector('#about-open')?.addEventListener('click', () => about?.showModal());
+  // Closing About can leave focus on its hidden button, which would swallow the next keys.
+  // Blur as soon as it closes: an observer runs before the next key press, the close event may not.
+  if (about) new MutationObserver(() => { if (!about.open) (document.activeElement as HTMLElement | null)?.blur?.(); }).observe(about, { attributeFilter: ['open'] });
 
   const show = document.createElement('button');
   show.type = 'button';
@@ -146,7 +149,7 @@ export function mountChrome(o: MountOptions = {}) {
 
   addEventListener('keydown', (e) => {
     const t = e.target as HTMLElement | null;
-    if (e.metaKey || e.ctrlKey || e.altKey || t?.closest?.('input, textarea, select, [contenteditable], dialog')) return;
+    if (e.metaKey || e.ctrlKey || e.altKey || t?.closest?.('input, textarea, select, [contenteditable], dialog[open]')) return;
     if (e.key === '?' && about && !about.open) { e.preventDefault(); about.showModal(); }
     else if (o.hideKey !== false && (e.key === 'h' || e.key === 'H')) setHidden(!document.body.classList.contains('pc-hidden'));
   });
