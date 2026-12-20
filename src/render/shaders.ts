@@ -501,7 +501,9 @@ fn shadeSurface(water: WaterSurface, input: VertexOutput, surfaceTop: GrainProje
   // patches where dark heavy minerals have collected.
   let tone = 1.0 + 0.09 * reliefNoise(position / 0.11) + 0.05 * reliefNoise(position / 0.037 + 3.1);
   let minerals = smoothstep(0.12, 0.42, reliefNoise(position / 0.06 + 11.7) + 0.35 * reliefNoise(position / 0.013 - 2.9));
-  let naturalTone = tone * mix(vec3f(1.0), vec3f(0.78, 0.76, 0.79), minerals * 0.55);
+  // Sort finer heavy grains into streaks within the broader deposits.
+  let streaks = reliefNoise(position / vec2f(0.032, 0.004) + tone * 1.7);
+  let naturalTone = tone * (1.0 - 0.16 * minerals * streaks) * mix(vec3f(1.0), vec3f(0.78, 0.76, 0.79), minerals * 0.55);
   let beachAlbedo = mix(vec3f(0.59, 0.435, 0.25), grainAlbedo, appearanceDetail) * naturalTone * mix(vec3f(1.0), vec3f(0.52, 0.49, 0.45), damp);
   // Kinetic color is a target albedo; each grain keeps its own brightness.
   let albedo = mix(beachAlbedo, view.tint.rgb * dot(beachAlbedo, vec3f(0.2126, 0.7152, 0.0722)) / 0.45, kinetic);
@@ -569,7 +571,8 @@ fn shadeSurface(water: WaterSurface, input: VertexOutput, surfaceTop: GrainProje
     let mirror = waterReflection(water.surface, reflect(-fromSurface, water.normal));
     let sunHalf = normalize(light + fromSurface);
     let sunFresnel = 0.02 + 0.98 * pow(1.0 - max(dot(sunHalf, fromSurface), 0.0), 5.0);
-    let sunFacing = step(0.0, dot(water.normal, light));
+    let sunCosine = max(0.0, dot(water.normal, light));
+    let sunFacing = geometryAttenuation(sunCosine, facing) * smoothstep(0.0, 0.035, sunCosine);
     let glitter = view.sun.rgb * surfaceSun * sunFacing * microfacetDistribution(${WATER_GLOSS ** 4}, max(dot(water.normal, sunHalf), 0.0)) * sunFresnel / (4.0 * facing);
     let silt = waterSilt * ${WATER_OPTICS.siltScatter} * (environment(vec3f(0.0, 1.0, 0.0)) * 0.5 + view.sun.rgb * surfaceSun * 0.2) * (vec3f(1.0) - transmitted);
     let throughWater = radiance * transmitted * (1.0 - surfaceFresnel) + mirror * surfaceFresnel + glitter + silt;
