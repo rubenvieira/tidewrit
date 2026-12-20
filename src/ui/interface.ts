@@ -78,13 +78,17 @@ function createElements(root: HTMLDivElement) {
       close: 'Back to the sand',
     })}
     <p id="feedback" class="feedback" role="status" aria-live="polite" aria-atomic="true" hidden></p>
-    <section class="overlay" aria-live="polite"><div class="boot-panel">${logo}<h2>One quiet moment.</h2><p class="status">Preparing the sand bed…</p><div class="boot-line"></div><pre class="diagnostics" hidden></pre><button id="reload" type="button" hidden>Try again</button></div></section>`
+    <section class="overlay" aria-live="polite"><div class="boot-panel">${logo}<h2>One quiet moment.</h2><p class="status">Preparing the sand bed…</p><div class="boot-line"></div><div class="preview" hidden>
+      <video aria-label="A drawing in the sand washed away by a wave" controls muted playsinline loop preload="none"></video>
+      <div class="recovery"><button id="reload" type="button">Try again</button><a href="https://play.rubenv.net/">All experiments</a></div>
+      <details><summary>Technical details</summary><pre class="diagnostics"></pre></details>
+    </div></div></section>`
   const element = <ElementType extends HTMLElement>(selector: string) => root.querySelector<ElementType>(selector)!
   element<HTMLButtonElement>('#reload').onclick = () => window.location.reload()
   return {
     root, canvas: element<HTMLCanvasElement>('canvas'), overlay: element<HTMLElement>('.overlay'),
     title: element<HTMLElement>('.boot-panel h2'), status: element<HTMLElement>('.status'),
-    diagnostics: element<HTMLElement>('.diagnostics'), reload: element<HTMLButtonElement>('#reload'),
+    diagnostics: element<HTMLElement>('.diagnostics'), preview: element<HTMLElement>('.preview'), film: element<HTMLVideoElement>('.preview video'),
     radius: element<HTMLInputElement>('#radius'), reset: element<HTMLButtonElement>('#reset'),
     tools: [...root.querySelectorAll<HTMLButtonElement>('[data-tool]')],
     symmetry: element<HTMLButtonElement>('#symmetry'), zen: element<HTMLButtonElement>('#zen'), light: element<HTMLButtonElement>('#light'),

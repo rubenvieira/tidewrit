@@ -31,16 +31,22 @@ export class BootMonitor {
     this.ui.overlay.classList.remove('ready')
     this.ui.overlay.classList.add('failed')
     this.ui.overlay.removeAttribute('aria-hidden')
-    this.ui.title.textContent = 'The sand could not continue.'
-    this.ui.status.textContent = 'Tidewrit requires a current browser and hardware-accelerated WebGPU. No lower-quality renderer has been substituted.'
-    this.ui.diagnostics.hidden = false
+    this.ui.title.textContent = 'Watch the tide.'
+    this.ui.status.textContent = 'The interactive sand needs hardware-accelerated WebGPU. You can play the short film here or try again with graphics acceleration enabled.'
+    // Leave the film completely unloaded during successful boots.
+    this.ui.film.poster = 'https://cdn.rubenv.net/tide-writ/cover-poster-1792178664.jpg'
+    this.ui.film.src = 'https://cdn.rubenv.net/tide-writ/cover-loop-1792178664.mp4'
+    this.ui.preview.hidden = false
+    for (const child of this.ui.root.children) {
+      if (child instanceof HTMLElement && child !== this.ui.overlay) child.inert = true
+    }
+    this.ui.film.focus()
     this.ui.diagnostics.textContent = [
       `Stage: ${this.currentStage}`, `Error: ${error.message}`,
       `Viewport: ${window.innerWidth} × ${window.innerHeight}; device DPR: ${window.devicePixelRatio}`,
       `Drawing buffer: ${this.ui.canvas.width} × ${this.ui.canvas.height}`,
       `Adapter: ${this.adapter}`, `Platform: ${navigator.userAgent}`,
     ].join('\n')
-    this.ui.reload.hidden = false
     console.error(`[Tidewrit: ${this.currentStage}]`, error)
   }
 }
